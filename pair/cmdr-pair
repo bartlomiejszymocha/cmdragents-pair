@@ -1,0 +1,210 @@
+#!/bin/sh
+# Pairs Cmdr on a phone with this Mac by a QR code, over SSH and nothing else.
+#
+#   cmdr-pair [--text]   in a terminal: shows the QR (as a picture in Herdr, Ghostty, Kitty
+#                           or WezTerm; in text blocks elsewhere or with --text) and waits until
+#                           the phone has paired or 5 minutes have passed. Ctrl-C cancels.
+#   start [--png FILE]      the same pairing for a program (Herdr's "Pair a phone"): prints JSON
+#                           with the link, the QR's PNG, when it expires and its token
+#   status TOKEN            waiting | paired | expired
+#   cancel TOKEN            removes the one-time key and the QR
+#   accept TOKEN            run by sshd alone, as the one-time key's forced command
+#
+# Nothing listens on a port. A pairing puts a one-time key in ~/.ssh/authorized_keys that
+# `restrict` and `command=` limit to `accept`, and `expiry-time` ends after 5 minutes. The QR
+# carries that key, so it is shown on this Mac's own screen and lasts one pairing: the phone
+# signs in with it, sends its own public key, `accept` adds it and removes the one-time key.
+set -u
+umask 077
+
+# This file's real place (it is usually reached through a link in ~/.local/bin), which sshd
+# runs `accept` from.
+self=$0
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+HERE=$(cd "$(dirname "$self")" && pwd)
+SELF="$HERE/$(basename "$self")"
+STATE="${CMDR_PAIR_STATE:-$HOME/.local/state/cmdr-pair}"
+# Tests point these at a scratch sshd: the keys file, the host keys' folder and the address.
+KEYS="${CMDR_PAIR_KEYS:-$HOME/.ssh/authorized_keys}"
+HOST_KEYS="${CMDR_PAIR_HOST_KEYS:-/etc/ssh}"
+MARK="cmdr-pair-"
+MINUTES=5
+KEY_LINE='^ssh-ed25519 [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$'
+
+token_ok() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{32}$'; }
+
+# authorized_keys without the one-time keys of `token` (all of them when empty), written back in
+# place so the file keeps its owner and mode.
+drop_one_time() {
+  [ -f "$KEYS" ] || return 0
+  tmp=$(mktemp "$(dirname "$KEYS")/.cmdr-pair.XXXXXX") || return 1
+  grep -v -- " $MARK$1" "$KEYS" > "$tmp"
+  cat "$tmp" > "$KEYS"
+  rm -f "$tmp"
+}
+
+# Adds a line unless it is there, without gluing it to a last line that has no newline.
+add_line() {
+  mkdir -p "$(dirname "$KEYS")" && touch "$KEYS" || return 1
+  { [ ! -s "$KEYS" ] || [ -z "$(tail -c 1 "$KEYS")" ] || echo >> "$KEYS"; } &&
+  { grep -qxF -- "$1" "$KEYS" || printf '%s\n' "$1" >> "$KEYS"; }
+}
+
+tailnet_name() {
+  for t in /usr/local/bin/tailscale /opt/homebrew/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
+    if [ -x "$t" ]; then
+      "$t" status --self --json 2>/dev/null | /usr/bin/plutil -extract Self.DNSName raw -o - - 2>/dev/null | sed 's/\.$//' | tr 'A-Z' 'a-z'
+      return
+    fi
+  done
+}
+
+b64url() { base64 | tr -d '\n=' | tr '+/' '-_'; }
+
+# The host keys' fingerprints, SHA256 of each key's wire form (what Cmdr pins), in base64url
+# and joined by dots.
+fingerprints() {
+  for f in "$HOST_KEYS"/ssh_host_*_key.pub; do
+    [ -r "$f" ] || continue
+    awk '{print $2}' "$f" | base64 -D 2>/dev/null | /usr/bin/openssl dgst -sha256 -binary | b64url
+    echo
+  done | grep . | paste -sd. -
+}
+
+# The 32-byte seed of an unencrypted OpenSSH ed25519 private key, in base64url. Everything
+# before it has a fixed length (the comment comes after), so it sits at byte 161; the public
+# key's copy right after it (193) must match the one in the header (62), or nothing is sent.
+seed_of() {
+  sed '1d;$d' "$1" | base64 -D > "$1.bin" 2>/dev/null || return 1
+  [ "$(dd if="$1.bin" bs=1 skip=62 count=32 2>/dev/null | od -An -tx1)" = \
+    "$(dd if="$1.bin" bs=1 skip=193 count=32 2>/dev/null | od -An -tx1)" ] || return 1
+  dd if="$1.bin" bs=1 skip=161 count=32 2>/dev/null | b64url
+}
+
+json_string() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+# A failure: JSON for a program (`start`), a plain line for a person in a terminal.
+MODE=json
+fail() {
+  if [ $MODE = json ]; then printf '{"error":"%s"}\n' "$1"; else printf '%s\n' "$1" >&2; fi
+  exit 1
+}
+
+# Sets TOKEN, LINK, PNG, EXPIRES, NAME, HOST, or prints a JSON error and exits.
+begin() {
+  png_out=$1
+  drop_one_time "" || fail "Could not open ~/.ssh/authorized_keys."
+  HOST=${CMDR_PAIR_HOST:-$(tailnet_name)}
+  [ -n "$HOST" ] || fail "Tailscale is not running on this Mac. Open Tailscale and sign in, then try again."
+  TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  work=$(mktemp -d) || exit 1
+  ssh-keygen -q -t ed25519 -N "" -C "$MARK$TOKEN" -f "$work/key" || { rm -rf "$work"; fail "Could not make a key."; }
+  # sshd passes the forced command no environment, so overridden paths ride in it.
+  env=""
+  [ -n "${CMDR_PAIR_KEYS:-}" ] && env="$env CMDR_PAIR_KEYS='$KEYS'"
+  [ -n "${CMDR_PAIR_STATE:-}" ] && env="$env CMDR_PAIR_STATE='$STATE'"
+  line="expiry-time=\"$(date -u -v+${MINUTES}M +%Y%m%d%H%M)Z\",restrict,command=\"${env# }${env:+ }/bin/sh '$SELF' accept $TOKEN\" $(cat "$work/key.pub")"
+  add_line "$line" || { rm -rf "$work"; fail "Could not write ~/.ssh/authorized_keys."; }
+  NAME=$(scutil --get ComputerName 2>/dev/null || hostname -s)
+  EXPIRES=$(( $(date +%s) + MINUTES * 60 ))
+  user=$(id -un)
+  seed=$(seed_of "$work/key")
+  fps=$(fingerprints)
+  rm -rf "$work"
+  [ ${#seed} = 43 ] || { drop_one_time "$TOKEN"; fail "Could not read the one-time key."; }
+  [ -n "$fps" ] || { drop_one_time "$TOKEN"; fail "Could not read this Mac's SSH host keys. Is Remote Login on?"; }
+  # Plain characters only, so the link needs no escaping and stays short enough for a QR a
+  # phone reads at a glance.
+  printf '%s' "$HOST$user" | grep -Eq '^[A-Za-z0-9._-]+$' || { drop_one_time "$TOKEN"; fail "The account or Tailscale name has characters a pairing link can't carry."; }
+  LINK="cmdr://pair?v=1&h=$HOST&p=${CMDR_PAIR_PORT:-22}&u=$user&k=$seed&f=$fps&e=$EXPIRES"
+  mkdir -p "$STATE"
+  PNG=${png_out:-"$STATE/qr-$TOKEN.png"}
+  mkdir -p "$(dirname "$PNG")"
+  osascript -l JavaScript "$HERE/qr.js" "$LINK" "$PNG" >/dev/null 2>&1 || { drop_one_time "$TOKEN"; fail "Could not draw the QR code."; }
+}
+
+start() {
+  png=""
+  [ "${1:-}" = "--png" ] && png=${2:-}
+  begin "$png"
+  printf '{"token":"%s","link":"%s","png":"%s","expires":%s,"name":"%s","host":"%s"}\n' \
+    "$TOKEN" "$LINK" "$(json_string "$PNG")" "$EXPIRES" "$(json_string "$NAME")" "$(json_string "$HOST")"
+}
+
+# The QR as a picture, by the Kitty graphics protocol, 40 columns wide.
+show_picture() {
+  data=$(base64 -i "$1" | tr -d '\n')
+  first=1
+  while [ -n "$data" ]; do
+    chunk=$(printf '%s' "$data" | cut -c1-4096)
+    data=$(printf '%s' "$data" | cut -c4097-)
+    more=1; [ -z "$data" ] && more=0
+    if [ $first = 1 ]; then printf '\033_Ga=T,f=100,c=40,m=%s;%s\033\\' "$more" "$chunk"; first=0
+    else printf '\033_Gm=%s;%s\033\\' "$more" "$chunk"; fi
+  done
+  printf '\n'
+}
+
+can_show_pictures() {
+  [ -n "${KITTY_WINDOW_ID:-}" ] && return 0
+  case "${TERM_PROGRAM:-}" in ghostty|WezTerm) return 0 ;; esac
+  case "${TERM:-}" in xterm-kitty|xterm-ghostty) return 0 ;; esac
+  return 1
+}
+
+interactive() {
+  text=0; [ "${1:-}" = "--text" ] && text=1
+  MODE=text
+  begin ""
+  trap 'drop_one_time "$TOKEN"; rm -f "$PNG"; printf "\nCancelled. The code no longer works.\n"; exit 130' INT TERM
+  printf '\nPair Cmdr with %s\n\n' "$NAME"
+  if [ $text = 0 ] && can_show_pictures; then show_picture "$PNG"
+  else osascript -l JavaScript "$HERE/qr.js" "$LINK" - 2>/dev/null; fi
+  printf '\nIn Cmdr on your phone: Add host > Scan code.\n'
+  printf 'No camera? Paste this link in Cmdr instead:\n%s\n' "$LINK"
+  printf 'The code works once and for %s minutes. Ctrl-C cancels.\n\n' "$MINUTES"
+  while :; do
+    case $(status "$TOKEN") in
+      paired) rm -f "$PNG"; printf 'Paired. Cmdr on your phone signs in to %s with its own key now.\n' "$NAME"; exit 0 ;;
+    esac
+    if [ "$(date +%s)" -ge "$EXPIRES" ]; then
+      drop_one_time "$TOKEN"; rm -f "$PNG"
+      printf 'The code expired. Run cmdr-pair again for a new one.\n'; exit 1
+    fi
+    sleep 1
+  done
+}
+
+accept() {
+  token_ok "${1:-}" || { echo "cmdr-pair: bad token"; exit 1; }
+  phone=${SSH_ORIGINAL_COMMAND:-}
+  printf '%s' "$phone" | grep -Eq "$KEY_LINE" || { echo "cmdr-pair: not an ed25519 public key"; exit 1; }
+  add_line "$phone" || { echo "cmdr-pair: could not write authorized_keys"; exit 1; }
+  drop_one_time "$1"
+  mkdir -p "$STATE" && : > "$STATE/$1.paired"
+  echo cmdr-paired
+}
+
+status() {
+  token_ok "${1:-}" || { echo expired; return; }
+  if [ -f "$STATE/$1.paired" ]; then echo paired
+  elif [ -f "$KEYS" ] && grep -q -- " $MARK$1" "$KEYS"; then echo waiting
+  else echo expired; fi
+}
+
+cancel() {
+  token_ok "${1:-}" || return 0
+  drop_one_time "$1"
+  rm -f "$STATE/qr-$1.png" "$STATE/$1.paired"
+}
+
+case "${1:-}" in
+  ""|--text) interactive "${1:-}" ;;
+  start) shift; start "$@" ;;
+  accept) accept "${2:-}" ;;
+  status) status "${2:-}" ;;
+  cancel) cancel "${2:-}" ;;
+  *) echo "usage: cmdr-pair [--text] | start [--png FILE] | status TOKEN | cancel TOKEN" >&2; exit 2 ;;
+esac

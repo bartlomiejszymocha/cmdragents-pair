@@ -1,0 +1,42 @@
+#!/bin/sh
+# Puts cmdr-pair on this Mac and shows the pairing QR at once. What a person runs, as the app shows it:
+#
+#   curl -fsSL https://cmdragents.com/install | sh
+#
+# Copies cmdr-pair and qr.js to ~/.local/share/cmdr/pair (a fixed place: sshd runs cmdr-pair from there when the
+# phone pairs), links ~/.local/bin/cmdr-pair to it, then runs it. Run again, it updates both files. Nothing else on
+# the Mac changes. CMDR_INSTALL_BASE points it at other copies of the files (tests); CMDR_INSTALL_NO_RUN=1 installs
+# without showing the QR.
+set -eu
+
+BASE=${CMDR_INSTALL_BASE:-https://cmdragents.com/pair}
+DEST="$HOME/.local/share/cmdr/pair"
+BIN="$HOME/.local/bin"
+
+say() { printf '%s\n' "$*"; }
+fail() { say "cmdr: $*" >&2; exit 1; }
+
+[ "$(uname -s)" = Darwin ] || fail "Cmdr pairs with a Mac; this is $(uname -s)."
+command -v curl >/dev/null 2>&1 || fail "curl is missing."
+
+mkdir -p "$DEST" "$BIN"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for file in cmdr-pair qr.js; do
+  curl -fsSL "$BASE/$file" -o "$tmp/$file" || fail "Could not download $file from $BASE."
+  [ -s "$tmp/$file" ] || fail "$file came empty from $BASE."
+done
+head -n 1 "$tmp/cmdr-pair" | grep -q '^#!/bin/sh' || fail "What came from $BASE is not cmdr-pair."
+mv "$tmp/cmdr-pair" "$tmp/qr.js" "$DEST/"
+chmod 755 "$DEST/cmdr-pair"
+ln -sf "$DEST/cmdr-pair" "$BIN/cmdr-pair"
+say "Installed cmdr-pair in $BIN."
+
+case ":$PATH:" in
+  *":$BIN:"*) ;;
+  *) say "Add $BIN to your PATH to run cmdr-pair by name next time: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
+esac
+
+[ "${CMDR_INSTALL_NO_RUN:-}" = 1 ] && exit 0
+# The script came through a pipe, so the QR's wait reads the terminal itself.
+if [ -r /dev/tty ]; then exec "$BIN/cmdr-pair" </dev/tty; else exec "$BIN/cmdr-pair"; fi
